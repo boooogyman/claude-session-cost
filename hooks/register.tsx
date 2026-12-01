@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Totals } from '../types'
+import type { Mark, Totals, Turn } from '../types'
 
 const ZERO: Totals = {
   input: 0,
@@ -12,10 +12,19 @@ const ZERO: Totals = {
   agentTotal: 0,
 }
 
-// Тег форми: змінити, коли змінюються поля Totals.
+// Теги форми: змінити, коли змінюються поля типу.
 const totals = atom({ plugin: 'session-tokens', key: 'totals' } as const, ZERO, {
   shape: 'totals-1',
 })
+const mark = atom({ plugin: 'session-tokens', key: 'mark' } as const, null, {
+  shape: 'mark-1',
+})
+const history = atom({ plugin: 'session-tokens', key: 'history' } as const, [], {
+  shape: 'history-1',
+})
+
+const KEEP = 50
+const SHOW = 10
 
 const sum = (t: Totals) => t.input + t.output + t.cacheRead + t.cacheWrite
 
@@ -25,20 +34,39 @@ export const fmt = (n: number): string => {
   return `${(n / 1_000_000).toFixed(n < 10_000_000 ? 2 : 1)}M`
 }
 
-// Суфікс, який мод дописує до назви сесії: « · ≈$1.23» (і старий « · 62k»).
-const SUFFIX = / · (?:≈\$\d+(?:\.\d+)?|\d+(?:\.\d+)?[kM]?)$/
-
 export const usd = (n: number): string =>
   n < 10 ? n.toFixed(2) : n < 100 ? n.toFixed(1) : n.toFixed(0)
 
-export const titled = (title: string, cost: number): string =>
-  `${title.replace(SUFFIX, '')} · ≈$${usd(cost)}`
+// Суфікс мода в назві: « · ≈$1.23 · +$0.08», « · ≈$1.23», старий « · 62k».
+const NUM = String.raw`\d+(?:\.\d+)?`
+const SUFFIX = new RegExp(
+  String.raw` · (?:≈\$${NUM}(?: · \+\$${NUM})?|${NUM}[kM]?)$`,
+)
+
+export const titled = (title: string, total: number, last?: number): string =>
+  `${title.replace(SUFFIX, '')} · ≈$${usd(total)}` +
+  (last === undefined ? '' : ` · +$${usd(last)}`)
+
+const BARS = '▁▂▃▄▅▆▇█'
+
+export const spark = (xs: readonly number[]): string => {
+  const max = Math.max(...xs, 0)
+  if (max <= 0) return '▁'.repeat(xs.length)
+  return xs
+    .map(x => BARS[Math.min(BARS.length - 1, Math.floor((x / max) * BARS.length))] ?? '▁')
+    .join('')
+}
+
+const hhmm = (ms: number): string => {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'tokens',
-      description: 'Токени сесії детально; /tokens reset — обнулити',
+      description: 'Токени і вартість сесії по ходах; /tokens reset — обнулити',
     })
 
     return next(e)
@@ -67,32 +95,50 @@ export const register: Register = on => {
     return res
   })
 
-  // Назва сесії оновлюється на кожне надіслане повідомлення.
+  // На кожне надіслане повідомлення: закрити попередній хід і оновити назву.
   on('classic.UserPromptSubmit', async ($, e, next) => {
     const res = await next(e)
-    // Поки назви немає, її генерує застосунок — не заважати.
-    if (!e.session_title) return res
-    // Оцінка /cost за всю сесію (не лише з моменту завантаження мода).
     const { cost } = await $.session.usage()
-    if (!cost || cost.usd <= 0) return res
+    if (!cost) return res
+    const now: Mark = {
+      at: await $.clock.now(),
+      usd: cost.usd,
+      tokens: sum(await read($, totals)),
+    }
+    const prev = await read($, mark)
+    await update($, mark, () => now)
 
-    return { ...res, sessionTitle: titled(e.session_title, cost.usd) }
+    let last: number | undefined
+    if (prev) {
+      const turn: Turn = {
+        at: prev.at,
+        usd: Math.max(0, now.usd - prev.usd),
+        tokens: Math.max(0, now.tokens - prev.tokens),
+      }
+      last = turn.usd
+      await update($, history, h => [...h, turn].slice(-KEEP))
+    }
+
+    // Поки назви немає, її генерує застосунок — не заважати.
+    if (!e.session_title || cost.usd <= 0) return res
+
+    return { ...res, sessionTitle: titled(e.session_title, cost.usd, last) }
   })
 
   on('command.run', { command: 'tokens' }, async ($, e) => {
     if (e.args.trim() === 'reset') {
       await update($, totals, () => ZERO)
-      return { text: 'Лічильник обнулено.', isTextDisplayOnly: true }
+      await update($, history, () => [])
+      await update($, mark, () => null)
+      return { text: 'Лічильник і історію обнулено.', isTextDisplayOnly: true }
     }
 
     const t = await read($, totals)
+    const h = await read($, history)
     const usage = await $.session.usage()
     const lines = [
       `Усього: ${fmt(sum(t))} (${t.requests} запитів)`,
-      `Вхід: ${fmt(t.input)}`,
-      `Вихід: ${fmt(t.output)}`,
-      `Кеш, читання: ${fmt(t.cacheRead)}`,
-      `Кеш, запис: ${fmt(t.cacheWrite)}`,
+      `Вхід ${fmt(t.input)} · вихід ${fmt(t.output)} · кеш ${fmt(t.cacheRead)} читання / ${fmt(t.cacheWrite)} запис`,
       `З них сабагенти: ${fmt(t.agentTotal)}`,
     ]
     if (usage.context.tokens !== undefined) {
@@ -102,6 +148,17 @@ export const register: Register = on => {
     }
     if (usage.cost) {
       lines.push(`Вартість (оцінка): $${usage.cost.usd.toFixed(2)}`)
+    }
+    if (h.length > 0) {
+      const avg = h.reduce((s, x) => s + x.usd, 0) / h.length
+      lines.push(
+        '',
+        `Ходи (${h.length}): ${spark(h.map(x => x.usd))}  середній $${usd(avg)}`,
+        ...h
+          .slice(-SHOW)
+          .reverse()
+          .map(x => `${hhmm(x.at)}  $${usd(x.usd).padStart(5)}  ${fmt(x.tokens).padStart(6)}`),
+      )
     }
 
     return { text: lines.join('\n'), isTextDisplayOnly: true }

@@ -16,7 +16,14 @@ const BASE = {
   prompt: 'привіт',
 } as const
 
-test('рахує токени і дописує їх у назву сесії', async ($, on) => {
+const TOKENS = {
+  command: 'tokens',
+  args: '',
+  origin: { kind: 'composer' },
+  presentation: { isFullscreen: false, columns: 80 },
+} as const
+
+test('назва: сума і вартість останнього ходу; /tokens: історія', async ($, on) => {
   let n = 0
   const sizes = [usage(100, 2000, 50_000, 1000), usage(10, 500, 8000, 0)]
   on('turn.step', async function* (_, e) {
@@ -29,7 +36,7 @@ test('рахує токени і дописує їх у назву сесії', 
       usage: sizes[n++] ?? null,
     }
   })
-  let usd = 0
+  let usd = 0.5
   on('session.usage', () => ({
     value: {
       startedAt: 0,
@@ -39,38 +46,41 @@ test('рахує токени і дописує їх у назву сесії', 
     },
   }))
   on('classic.UserPromptSubmit', () => ({}))
+  on('clock.now', () => ({ value: Date.UTC(2026, 11, 1, 10, 0) }))
 
-  // Поки нічого не витрачено, назву не чіпає.
-  const before = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія' })
-  expect(before.sessionTitle).toBe(undefined)
+  // Перше повідомлення: попереднього ходу ще нема — лише сума.
+  const r1 = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія · 62k' })
+  expect(r1.sessionTitle).toBe('Моя сесія · ≈$0.50')
 
   const step = { turnId: 't', index: 0, model: 'opus', messageCount: 1 }
   for await (const _ of $.turn.step(step)) void _
   for await (const _ of $.turn.step({ ...step, agentId: 'a1' })) void _
   usd = 1.234
 
-  const r1 = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія' })
-  expect(r1.sessionTitle).toBe('Моя сесія · ≈$1.23')
-  // Старий суфікс (і токенний з попередньої версії) замінюється, а не накопичується.
+  // Друге: хід коштував 0.734.
   const r2 = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія · ≈$0.50' })
-  expect(r2.sessionTitle).toBe('Моя сесія · ≈$1.23')
-  const r2b = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія · 62k' })
-  expect(r2b.sessionTitle).toBe('Моя сесія · ≈$1.23')
-  usd = 42.37
-  const r2c = await $.classic.UserPromptSubmit({ ...BASE, session_title: 'Моя сесія · ≈$1.23' })
-  expect(r2c.sessionTitle).toBe('Моя сесія · ≈$42.4')
-  // Без назви — хай генерує застосунок.
-  const r3 = await $.classic.UserPromptSubmit({ ...BASE })
-  expect(r3.sessionTitle).toBe(undefined)
+  expect(r2.sessionTitle).toBe('Моя сесія · ≈$1.23 · +$0.73')
 
-  const r = await $.command.run({
-    command: 'tokens',
-    args: '',
-    origin: { kind: 'composer' },
-    presentation: { isFullscreen: false, columns: 80 },
+  // Третє: хід нічого не коштував; суфікс замінюється, а не накопичується.
+  const r3 = await $.classic.UserPromptSubmit({
+    ...BASE,
+    session_title: 'Моя сесія · ≈$1.23 · +$0.73',
   })
+  expect(r3.sessionTitle).toBe('Моя сесія · ≈$1.23 · +$0.00')
+
+  // Без назви — хай генерує застосунок.
+  const r4 = await $.classic.UserPromptSubmit({ ...BASE })
+  expect(r4.sessionTitle).toBe(undefined)
+
+  const r = await $.command.run(TOKENS)
   expect(r.text).toContain('Усього: 62k (2 запитів)')
   expect(r.text).toContain('З них сабагенти: 8.5k')
-  expect(r.text).toContain('Вартість (оцінка): $42.37')
+  expect(r.text).toContain('Вартість (оцінка): $1.23')
+  expect(r.text).toContain('Ходи (3): █▁▁')
+  expect(r.text).toMatch(/\$ 0\.73 +62k/)
   expect(r.isTextDisplayOnly).toBe(true)
+
+  await $.command.run({ ...TOKENS, args: 'reset' })
+  const after = await $.command.run(TOKENS)
+  expect(after.text).not.toContain('Ходи')
 })
