@@ -1,0 +1,5 @@
+{
+  "name": "claude-session-cost",
+  "owner": { "name": "boooogyman" },
+  "plugins": [{ "name": "session-tokens", "source": "./" }]
+}

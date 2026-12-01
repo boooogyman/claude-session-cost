@@ -1,0 +1,6 @@
+{
+  "name": "session-tokens",
+  "version": "0.1.0",
+  "description": "Вартість поточної сесії в її назві і команда /tokens з токенами",
+  "types": "./types/index.d.ts"
+}
